@@ -2,6 +2,7 @@
 package cachehttp
 
 import (
+	"encoding/json"
 	"errors"
 	"io"
 	"math"
@@ -20,9 +21,20 @@ var chaveValida = regexp.MustCompile(`^[A-Za-z0-9_-]{1,128}$`)
 
 type tratador struct{ armazenamento *cache.Cache }
 
-// Novo atende GET, PUT e DELETE em /cache/{chave}.
+// Novo atende GET, PUT e DELETE em /cache/{chave} e GET em /estatisticas.
 func Novo(armazenamento *cache.Cache) http.Handler {
-	return tratador{armazenamento}
+	rotas := http.NewServeMux()
+	rotas.Handle("/cache/", tratador{armazenamento})
+	rotas.HandleFunc("/estatisticas", func(w http.ResponseWriter, r *http.Request) {
+		if r.Method != http.MethodGet {
+			w.Header().Set("Allow", "GET")
+			http.Error(w, "método não aceito", http.StatusMethodNotAllowed)
+			return
+		}
+		w.Header().Set("Content-Type", "application/json")
+		_ = json.NewEncoder(w).Encode(armazenamento.Estatisticas())
+	})
+	return rotas
 }
 
 func (h tratador) ServeHTTP(w http.ResponseWriter, r *http.Request) {

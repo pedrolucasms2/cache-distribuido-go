@@ -25,6 +25,8 @@ type Resultado struct {
 	Requisicoes        int
 	P50MS              float64
 	P95MS              float64
+	MediaMS            float64
+	VazaoRPS           float64
 	Acertos            int
 	Ausencias          int
 	ErrosLeitura       int
@@ -49,15 +51,16 @@ func Executar(ctx context.Context, cliente Cache, origem Origem, chaves []string
 	amostras := make([]amostra, len(chaves))
 	trabalhadores = min(trabalhadores, len(chaves))
 	lote, extra := len(chaves)/trabalhadores, len(chaves)%trabalhadores
+	inicio := time.Now()
 	var wg sync.WaitGroup
 	wg.Add(trabalhadores)
 	for i := 0; i < trabalhadores; i++ {
-		inicio := i*lote + min(i, extra)
-		fim := (i+1)*lote + min(i+1, extra)
-		go medirLote(ctx, cliente, origem, chaves[inicio:fim], amostras[inicio:fim], &wg)
+		de := i*lote + min(i, extra)
+		ate := (i+1)*lote + min(i+1, extra)
+		go medirLote(ctx, cliente, origem, chaves[de:ate], amostras[de:ate], &wg)
 	}
 	wg.Wait()
-	return resumir(amostras), ctx.Err()
+	return resumir(amostras, time.Since(inicio)), ctx.Err()
 }
 
 func medirLote(ctx context.Context, cliente Cache, origem Origem, chaves []string, amostras []amostra, wg *sync.WaitGroup) {
@@ -84,11 +87,13 @@ func medir(ctx context.Context, cliente Cache, origem Origem, chave string) (s a
 	return s
 }
 
-func resumir(amostras []amostra) Resultado {
+func resumir(amostras []amostra, duracao time.Duration) Resultado {
 	resultado := Resultado{Requisicoes: len(amostras)}
 	latencias := make([]time.Duration, len(amostras))
+	var soma time.Duration
 	for i, s := range amostras {
 		latencias[i] = s.latencia
+		soma += s.latencia
 		resultado.Acertos += contar(s.acerto)
 		resultado.Ausencias += contar(s.ausencia)
 		resultado.ErrosLeitura += contar(s.erroLeitura)
@@ -100,6 +105,10 @@ func resumir(amostras []amostra) Resultado {
 	n := len(latencias)
 	resultado.P50MS = float64(latencias[(n-1)/2]) / float64(time.Millisecond)
 	resultado.P95MS = float64(latencias[n-n/20-1]) / float64(time.Millisecond)
+	resultado.MediaMS = float64(soma) / float64(n) / float64(time.Millisecond)
+	if duracao > 0 {
+		resultado.VazaoRPS = float64(n) / duracao.Seconds()
+	}
 	respostas := resultado.Acertos + resultado.Ausencias
 	resultado.TaxaAcertos = taxa(resultado.Acertos, respostas)
 	resultado.TaxaErrosLeitura = taxa(resultado.ErrosLeitura, respostas+resultado.ErrosLeitura)

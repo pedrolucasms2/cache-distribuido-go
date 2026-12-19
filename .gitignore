@@ -1,1 +1,6 @@
 /bin/
+/resultados/
+/docs/relatorio/*.aux
+/docs/relatorio/*.log
+/docs/relatorio/*.out
+.DS_Store

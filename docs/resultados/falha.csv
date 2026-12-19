@@ -1,0 +1,6 @@
+cenario,distribuicao,chaves,requisicoes,concorrencia,modo,p50_ms,p95_ms,media_ms,vazao_rps,acertos,ausencias,erros_leitura,erros_preenchimento,erros_origem,leituras_origem,taxa_acertos,taxa_erros_leitura
+aquecimento,uniforme,100,2000,4,cache,0.093,5.189,0.396,10021.900,1894,106,0,0,0,106,0.9470,0.0000
+dois nós ativos,uniforme,100,2000,4,cache,0.091,0.137,0.097,41007.625,2000,0,0,0,0,0,1.0000,0.0000
+B fora do ar,uniforme,100,2000,4,cache,5.106,5.843,2.911,1293.904,989,0,1011,0,0,1011,1.0000,0.5055
+B reiniciado,uniforme,100,2000,4,cache,0.096,0.195,0.257,15396.898,1944,56,0,0,0,56,0.9720,0.0000
+B repovoado,uniforme,100,2000,4,cache,0.094,0.143,0.100,39901.941,2000,0,0,0,0,0,1.0000,0.0000

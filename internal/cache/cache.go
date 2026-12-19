@@ -20,13 +20,24 @@ type entrada struct {
 	expiraEm     time.Time
 }
 
+// Estatisticas resume o estado e os eventos de um cache desde a criação.
+type Estatisticas struct {
+	Itens       int   `json:"itens"`
+	Capacidade  int   `json:"capacidade"`
+	Acertos     int64 `json:"acertos"`
+	Ausencias   int64 `json:"ausencias"`
+	Expiracoes  int64 `json:"expiracoes"`
+	RemocoesLRU int64 `json:"remocoes_lru"`
+}
+
 // Cache guarda entradas em memória e permite acesso concorrente após a criação com Novo.
 type Cache struct {
-	mu         sync.Mutex
-	capacidade int
-	entradas   map[string]*list.Element
-	ordem      list.List
-	agora      func() time.Time
+	mu           sync.Mutex
+	capacidade   int
+	entradas     map[string]*list.Element
+	ordem        list.List
+	agora        func() time.Time
+	estatisticas Estatisticas
 }
 
 // Novo cria um cache com a capacidade indicada.
@@ -44,14 +55,18 @@ func (c *Cache) Get(chave string) (string, error) {
 
 	elemento := c.entradas[chave]
 	if elemento == nil {
+		c.estatisticas.Ausencias++
 		return "", ErrChaveAusente
 	}
 	item := elemento.Value.(entrada)
 	if !item.expiraEm.IsZero() && !c.agora().Before(item.expiraEm) {
 		c.remover(elemento)
+		c.estatisticas.Expiracoes++
+		c.estatisticas.Ausencias++
 		return "", ErrChaveAusente
 	}
 	c.ordem.MoveToFront(elemento)
+	c.estatisticas.Acertos++
 	return item.valor, nil
 }
 
@@ -75,6 +90,7 @@ func (c *Cache) Put(chave, valor string, ttl time.Duration) error {
 	c.entradas[chave] = c.ordem.PushFront(item)
 	if len(c.entradas) > c.capacidade {
 		c.remover(c.ordem.Back())
+		c.estatisticas.RemocoesLRU++
 	}
 	return nil
 }
@@ -86,6 +102,15 @@ func (c *Cache) Delete(chave string) {
 	if elemento := c.entradas[chave]; elemento != nil {
 		c.remover(elemento)
 	}
+}
+
+// Estatisticas devolve uma cópia dos contadores e da ocupação atual.
+func (c *Cache) Estatisticas() Estatisticas {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	e := c.estatisticas
+	e.Itens, e.Capacidade = len(c.entradas), c.capacidade
+	return e
 }
 
 func (c *Cache) remover(elemento *list.Element) {

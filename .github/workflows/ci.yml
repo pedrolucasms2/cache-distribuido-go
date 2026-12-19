@@ -1,0 +1,40 @@
+name: CI
+
+on:
+  push:
+  pull_request:
+
+jobs:
+  testes:
+    name: Testes (Go ${{ matrix.go }})
+    runs-on: ubuntu-latest
+    strategy:
+      matrix:
+        go: ["1.22.x", "stable"]
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-go@v7
+        with:
+          go-version: ${{ matrix.go }}
+      - name: Formatação
+        run: test -z "$(gofmt -l .)"
+      - name: Análise estática
+        run: go vet ./...
+      - name: Testes com detector de corridas
+        run: go test -race -cover ./...
+
+  demonstracao:
+    name: Demonstração completa
+    needs: testes
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-go@v7
+        with:
+          go-version: stable
+      - name: Experimentos com dois nós
+        run: ./scripts/demo.sh
+      - uses: actions/upload-artifact@v7
+        with:
+          name: resultados-demo
+          path: resultados/

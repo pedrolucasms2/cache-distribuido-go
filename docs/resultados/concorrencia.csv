@@ -1,0 +1,9 @@
+cenario,distribuicao,chaves,requisicoes,concorrencia,modo,p50_ms,p95_ms,media_ms,vazao_rps,acertos,ausencias,erros_leitura,erros_preenchimento,erros_origem,leituras_origem,taxa_acertos,taxa_erros_leitura
+carga-c1,uniforme,100,2000,1,direto,5.647,5.668,5.624,177.813,0,0,0,0,0,2000,,
+carga-c1,uniforme,100,2000,1,cache,0.072,0.398,0.381,2622.761,1900,100,0,0,0,100,0.9500,0.0000
+carga-c4,uniforme,100,2000,4,direto,5.645,5.680,5.652,707.648,0,0,0,0,0,2000,,
+carga-c4,uniforme,100,2000,4,cache,0.094,5.178,0.401,9856.332,1894,106,0,0,0,106,0.9470,0.0000
+carga-c16,uniforme,100,2000,16,direto,5.647,5.690,5.606,2853.742,0,0,0,0,0,2000,,
+carga-c16,uniforme,100,2000,16,cache,0.216,5.647,0.654,23755.450,1875,125,0,0,0,125,0.9375,0.0000
+carga-c64,uniforme,100,2000,64,direto,5.646,5.688,5.643,11066.948,0,0,0,0,0,2000,,
+carga-c64,uniforme,100,2000,64,cache,0.420,6.435,1.165,50671.503,1796,204,0,0,0,204,0.8980,0.0000

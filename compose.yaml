@@ -1,0 +1,51 @@
+# Dois nós de cache e as ferramentas de cliente, sem precisar do Go instalado.
+#   docker compose up -d --build                    sobe os nós A (porta 8081) e B (porta 8082)
+#   docker compose run --rm cachectl put chave valor
+#   docker compose run --rm cachebench -concorrencia 16
+#   docker compose stop no-b / docker compose start no-b   simula a queda e a volta de B
+#   docker compose run --rm demo                    executa scripts/demo.sh em um contêiner Go
+
+x-imagem: &imagem
+  build: .
+  image: cache-distribuido-go:local
+
+x-no: &no
+  <<: *imagem
+  healthcheck:
+    test: ["CMD", "wget", "-qO-", "http://127.0.0.1:8080/estatisticas"]
+    interval: 2s
+    timeout: 1s
+    retries: 10
+
+x-cliente: &cliente
+  <<: *imagem
+  profiles: ["cliente"]
+  depends_on:
+    no-a: { condition: service_healthy }
+    no-b: { condition: service_healthy }
+
+services:
+  no-a:
+    <<: *no
+    command: ["cached", "-endereco", ":8080", "-capacidade", "1000"]
+    ports: ["8081:8080"]
+
+  no-b:
+    <<: *no
+    command: ["cached", "-endereco", ":8080", "-capacidade", "1000"]
+    ports: ["8082:8080"]
+
+  cachectl:
+    <<: *cliente
+    entrypoint: ["cachectl", "-nos", "http://no-a:8080,http://no-b:8080"]
+
+  cachebench:
+    <<: *cliente
+    entrypoint: ["cachebench", "-nos", "http://no-a:8080,http://no-b:8080"]
+
+  demo:
+    image: golang:1.22
+    profiles: ["demo"]
+    working_dir: /app
+    volumes: [".:/app"]
+    command: ["./scripts/demo.sh"]
