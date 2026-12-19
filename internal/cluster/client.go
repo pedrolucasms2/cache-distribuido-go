@@ -77,6 +77,12 @@ func (c *Cliente) Delete(ctx context.Context, chave string) error {
 	return nil
 }
 
+// NoResponsavel informa o endereço do nó que guarda a chave.
+func (c *Cliente) NoResponsavel(chave string) string { return c.no(chave) }
+
+// Nos devolve uma cópia da lista ordenada de nós.
+func (c *Cliente) Nos() []string { return append([]string(nil), c.nos...) }
+
 func (c *Cliente) no(chave string) string {
 	return c.nos[uint64(crc32.ChecksumIEEE([]byte(chave)))%uint64(len(c.nos))]
 }
