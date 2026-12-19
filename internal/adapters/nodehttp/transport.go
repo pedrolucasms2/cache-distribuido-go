@@ -3,6 +3,7 @@ package nodehttp
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
@@ -52,6 +53,24 @@ func origemInvalida(no string) bool {
 	endereco, erro := url.Parse(no)
 	return erro != nil || (endereco.Scheme != "http" && endereco.Scheme != "https") || endereco.Hostname() == "" ||
 		endereco.User != nil || endereco.Path != "" || endereco.RawQuery != "" || endereco.ForceQuery || endereco.Fragment != ""
+}
+
+// Estatisticas consulta os contadores e a ocupação de um nó.
+func Estatisticas(ctx context.Context, no string, prazo time.Duration) (cache.Estatisticas, error) {
+	var estatisticas cache.Estatisticas
+	requisicao, erro := http.NewRequestWithContext(ctx, http.MethodGet, strings.TrimSuffix(no, "/")+"/estatisticas", nil)
+	if erro != nil {
+		return estatisticas, erro
+	}
+	resposta, erro := (&http.Client{Timeout: prazo, CheckRedirect: recusarRedirecionamento}).Do(requisicao)
+	if erro != nil {
+		return estatisticas, erro
+	}
+	defer resposta.Body.Close()
+	if resposta.StatusCode != http.StatusOK {
+		return estatisticas, fmt.Errorf("status HTTP inesperado %d", resposta.StatusCode)
+	}
+	return estatisticas, json.NewDecoder(io.LimitReader(resposta.Body, 4096)).Decode(&estatisticas)
 }
 
 func recusarRedirecionamento(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }

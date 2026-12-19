@@ -54,6 +54,24 @@ func TestEntradasInvalidas(t *testing.T) {
 	verificarValor(t, c, "A", "a")
 }
 
+func TestEstatisticas(t *testing.T) {
+	c := novoCacheDeTeste(t, 2)
+	agora := time.Unix(0, 0)
+	c.agora = func() time.Time { return agora }
+	gravar(t, c, "A", "a", time.Second)
+	gravar(t, c, "B", "b", 0)
+	verificarValor(t, c, "B", "b")
+	verificarAusencia(t, c, "X")
+	agora = agora.Add(time.Second)
+	verificarAusencia(t, c, "A")
+	gravar(t, c, "C", "c", 0)
+	gravar(t, c, "D", "d", 0)
+	esperado := Estatisticas{Itens: 2, Capacidade: 2, Acertos: 1, Ausencias: 2, Expiracoes: 1, RemocoesLRU: 1}
+	if obtido := c.Estatisticas(); obtido != esperado {
+		t.Fatalf("Estatisticas() = %+v, esperado %+v", obtido, esperado)
+	}
+}
+
 func TestUsoConcorrente(t *testing.T) {
 	const trabalhadores = 32
 	c := novoCacheDeTeste(t, trabalhadores)

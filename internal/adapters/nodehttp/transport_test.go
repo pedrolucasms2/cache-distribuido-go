@@ -42,6 +42,25 @@ func TestDoisNosEFalha(t *testing.T) {
 	}
 }
 
+func TestEstatisticasDoNo(t *testing.T) {
+	no, _ := iniciarNo(t)
+	cliente, erro := Conectar(no.URL, time.Second)
+	verificarErro(t, erro)
+	ctx := context.Background()
+	verificarErro(t, cliente.Put(ctx, "a", "1", 0))
+	_, _ = cliente.Get(ctx, "a")
+	_, _ = cliente.Get(ctx, "b")
+	obtido, erro := Estatisticas(ctx, no.URL, time.Second)
+	esperado := cache.Estatisticas{Itens: 1, Capacidade: 10, Acertos: 1, Ausencias: 1}
+	if erro != nil || obtido != esperado {
+		t.Fatalf("Estatisticas = %+v, %v, esperado %+v", obtido, erro, esperado)
+	}
+	no.Close()
+	if _, erro := Estatisticas(ctx, no.URL, time.Second); erro == nil {
+		t.Fatal("Estatisticas de um nó encerrado deveria falhar")
+	}
+}
+
 func TestConectarValidaEnderecos(t *testing.T) {
 	for _, enderecos := range []string{"127.0.0.1:8081", "ftp://no", "http://", "http://no/caminho", "http://u:s@no", "http://no?x=1", "http://a,http://a"} {
 		if _, erro := Conectar(enderecos, time.Second); erro == nil {
