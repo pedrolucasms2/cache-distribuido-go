@@ -1,0 +1,408 @@
+% Relatório técnico no modelo IEEE Conference Template (Overleaf, arquivo conference_101719.tex).
+% Compilar com pdfLaTeX (padrão do Overleaf). As figuras em figuras/ são geradas por
+% scripts/graficos.py a partir de docs/resultados/.
+\documentclass[conference]{IEEEtran}
+\IEEEoverridecommandlockouts
+\usepackage[T1]{fontenc}
+\usepackage[utf8]{inputenc}
+\usepackage[brazilian]{babel}
+\usepackage{cite}
+\usepackage{amsmath,amssymb,amsfonts}
+\usepackage{algorithmic}
+\usepackage{graphicx}
+\usepackage{textcomp}
+\usepackage{xcolor}
+\usepackage{url}
+\usepackage{array}
+\newcolumntype{L}[1]{>{\raggedright\arraybackslash}p{#1}}
+\usepackage{tikz}
+\usetikzlibrary{positioning,fit,arrows.meta}
+\renewcommand{\IEEEkeywordsname}{Palavras-chave}
+% Quebra a lista de autores em duas linhas de três.
+\makeatletter
+\newcommand{\linebreakand}{\end{@IEEEauthorhalign}\hfill\mbox{}\par\mbox{}\hfill\begin{@IEEEauthorhalign}}
+\makeatother
+\newcommand{\cod}[1]{\texttt{\small #1}}
+\renewcommand{\algorithmicif}{\textbf{se}}
+\renewcommand{\algorithmicthen}{\textbf{então}}
+\renewcommand{\algorithmicend}{\textbf{fim}}
+\renewcommand{\algorithmicreturn}{\textbf{retorne}}
+\renewcommand{\algorithmiccomment}[1]{\hfill$\triangleright$~#1}
+
+\begin{document}
+
+\title{Servidor de Cache Distribuído com Hashing, TTL e LRU: Implementação e Avaliação Experimental%
+\thanks{Trabalho final avaliado pelo Prof.\ Dr.\ Diego Nunes Molinos. Código-fonte, dados e instruções de reprodução: \protect\url{https://github.com/pedrolucasms2/cache-distribuido-go}.}}
+
+% Os seis autores têm a mesma filiação, então ela aparece uma vez, abaixo dos nomes.
+% Para incluir e-mails, adicione um \IEEEauthorblockA abaixo de cada nome, como no modelo original.
+\author{
+\IEEEauthorblockN{Felype Henrique Hilário de Araujo}
+\and
+\IEEEauthorblockN{Iago Ferreira Germano}
+\and
+\IEEEauthorblockN{Leonardo Saraiva}
+\linebreakand
+\IEEEauthorblockN{Matheus Filipe Barcelos Balbino}
+\and
+\IEEEauthorblockN{Pedro Guagneli Furlan}
+\and
+\IEEEauthorblockN{Pedro Lucas Miranda Souza}
+\linebreakand
+\IEEEauthorblockA{\textit{Bacharelado em Sistemas de Informação}\\
+\textit{Universidade Federal de Uberlândia (UFU)}\\
+Uberlândia, MG, Brasil}
+}
+
+\maketitle
+
+\begin{abstract}
+Este trabalho apresenta um cache distribuído em memória, escrito em Go, que reparte pares chave-valor entre dois ou mais servidores para reduzir o tempo de acesso a uma fonte de dados lenta. Cada servidor atende \cod{GET}, \cod{PUT} e \cod{DELETE} por HTTP, expira entradas por TTL e substitui a entrada usada há mais tempo (LRU) quando atinge a capacidade. O cliente escolhe o servidor de cada chave por $\mathrm{CRC32}(\text{chave}) \bmod N$. Avaliamos o sistema com uma origem simulada de 5~ms por leitura. Com cache, a latência média caiu 14,8 vezes com uma tarefa e 4,8 vezes com 64 tarefas concorrentes. Com capacidade limitada, a taxa de acertos seguiu o limite teórico $C/K$ na carga uniforme e chegou a 70,5\% na carga Zipf, com oito vezes mais chaves que vagas. Na queda de um dos dois servidores, 50,6\% das leituras perderam o cache e foram atendidas pela origem, sem perda de dados para a aplicação. O projeto inclui 27 testes automatizados (93,8\% de cobertura) e reproduz todos os experimentos com um comando.
+\end{abstract}
+
+\begin{IEEEkeywords}
+cache distribuído, LRU, TTL, hashing, tolerância a falhas, Go.
+\end{IEEEkeywords}
+
+\section{Introdução}
+
+Aplicações que consultam bancos de dados ou serviços remotos repetem muitas vezes as mesmas leituras. Um cache guarda essas respostas em memória e evita refazer o trabalho na fonte original. Quando um único servidor não comporta todos os dados ou toda a carga, o cache é dividido entre vários servidores. Esse é o modelo de sistemas como o Memcached e o Redis, usados em larga escala~\cite{nishtala2013}.
+
+Um cache distribuído precisa decidir em qual servidor cada dado fica, limitar a validade dos dados, escolher o que descartar quando a memória acaba e continuar útil quando um servidor falha~\cite{coulouris2011,vansteen2023}. O objetivo deste trabalho foi construir um sistema que: (i)~ofereça as operações \cod{GET}, \cod{PUT} e \cod{DELETE}; (ii)~use pelo menos dois servidores; (iii)~distribua os dados por hashing; (iv)~expire dados por TTL; (v)~aplique a substituição LRU; e (vi)~seja acessível pela rede. A avaliação deveria comparar o tempo de resposta com e sem cache, medir a taxa de acertos sob cargas diferentes e analisar a disponibilidade dos dados na falha de um servidor.
+
+As contribuições são:
+\begin{itemize}
+\item uma implementação em Go com roteamento no cliente e nós independentes, com cada requisito ligado a testes automatizados;
+\item uma avaliação com 21 cenários de carga, que varia concorrência, número de chaves, distribuição de acesso e estado dos nós;
+\item a análise da falha e da recuperação de um nó e do custo de remapeamento do hashing modular;
+\item um defeito de desempenho real, encontrado pelo benchmark e corrigido com um teste de regressão.
+\end{itemize}
+
+A Seção~II resume os conceitos; a III descreve a arquitetura; a IV, o método; a V apresenta os resultados; a VI trata dos testes; a VII discute limitações; e a VIII conclui.
+
+\section{Fundamentação}
+
+\subsection{Cache-aside e taxa de acertos}
+Um \emph{acerto} ocorre quando o dado está no cache; uma \emph{ausência}, quando precisa ser buscado na origem. Com taxa de acertos $h$, custo de consulta ao cache $t_c$ e custo de leitura na origem $t_o$, o tempo médio de leitura é aproximadamente
+\begin{equation}
+\bar{t} \approx t_c + (1-h)\, t_o .
+\end{equation}
+Usamos o padrão \emph{cache-aside}: a aplicação consulta o cache e, em caso de ausência, lê a origem e grava o valor no cache~\cite{nishtala2013}. O cache é um acelerador opcional, e a origem continua sendo a fonte da verdade.
+
+\subsection{Expiração e substituição}
+O TTL limita por quanto tempo uma entrada pode ser servida. A expiração pode ser \emph{passiva}, verificada na leitura, ou \emph{ativa}, por varredura periódica; o Redis combina as duas~\cite{redis}. A política LRU descarta a entrada usada há mais tempo. Com um mapa e uma lista duplamente encadeada, todas as operações custam $O(1)$. Sob acesso uniforme a $K$ chaves com capacidade $C<K$, nenhuma política supera a taxa de acertos $C/K$. O LRU se destaca quando há chaves mais populares, como nas cargas da Web, que seguem aproximadamente a distribuição de Zipf~\cite{breslau1999}.
+
+\subsection{Distribuição por hashing}
+No hashing modular, o nó de uma chave é $h(\text{chave}) \bmod N$: cada cliente calcula o destino sozinho, e as chaves se dividem por igual. Quando $N$ muda, porém, a maioria das chaves troca de nó. O hashing consistente move apenas cerca de $1/N$ das chaves~\cite{karger1997} e é usado em sistemas como o Dynamo~\cite{decandia2007}.
+
+\subsection{Falhas}
+Sem replicação, cada chave tem um único dono. Quando ele cai, suas chaves ficam sem cache até a volta e retornam vazias, porque a memória é volátil~\cite{coulouris2011,vansteen2023}. No \emph{cache-aside}, isso custa latência e carga extra na origem, mas não perda de dados. Outro efeito conhecido é o \emph{cache stampede}: consultas concorrentes à mesma chave ausente vão todas à origem antes do primeiro preenchimento~\cite{nishtala2013}.
+
+\section{Arquitetura e Implementação}
+
+O sistema segue o modelo de \emph{roteamento no cliente} (Fig.~\ref{fig:arquitetura}). Os nós não trocam mensagens entre si; cada chave tem um único dono, e o cliente decide qual é. Esse modelo dispensa coordenador, não tem ponto único de falha no caminho dos dados e custa um único salto de rede por operação. O código separa o domínio (\cod{cache}, \cod{cluster}, \cod{benchmark}) dos adaptadores HTTP (\cod{cachehttp} no nó e \cod{nodehttp} no cliente). Isso permite testar o roteamento com transportes falsos e o cache sem rede. A Tabela~\ref{tab:requisitos} liga cada requisito à implementação e à verificação.
+
+\begin{figure}[t]
+\centering
+\begin{tikzpicture}[
+  font=\scriptsize,
+  caixa/.style={draw, rounded corners=1pt, fill=gray!10, align=center, inner sep=2.5pt, minimum width=24mm, minimum height=6.5mm},
+  grupo/.style={draw, densely dashed, rounded corners=2pt, inner sep=3pt},
+  seta/.style={-{Latex[length=1.5mm]}, semithick}]
+\node[caixa] (rot) at (0, 0.55) {\texttt{cluster.Cliente}\\CRC32(chave) mod $N$};
+\node[caixa] (tr) at (0, -0.55) {\texttt{nodehttp}\\transporte HTTP};
+\node[grupo, fit=(rot)(tr), label={[font=\scriptsize\bfseries]above:Cliente}] {};
+\node[caixa] (ha) at (4.6, 1.25) {\texttt{cachehttp}};
+\node[caixa] (ca) at (4.6, 0.45) {\texttt{cache.Cache}\\mapa + LRU + TTL};
+\node[grupo, fit=(ha)(ca), label={[font=\scriptsize\bfseries]right:A}] {};
+\node[caixa] (hb) at (4.6, -0.55) {\texttt{cachehttp}};
+\node[caixa] (cb) at (4.6, -1.35) {\texttt{cache.Cache}\\mapa + LRU + TTL};
+\node[grupo, fit=(hb)(cb), label={[font=\scriptsize\bfseries]right:B}] {};
+\draw[seta] (rot) -- (tr);
+\draw[seta] (ha) -- (ca);
+\draw[seta] (hb) -- (cb);
+\draw[semithick] (tr.east) -- ++(0.7,0) coordinate (m);
+\draw[seta] (m) |- node[pos=0.75, above] {resto 0} (ha.west);
+\draw[seta] (m) -- node[pos=0.55, above] {resto 1} (hb.west);
+\end{tikzpicture}
+\caption{Componentes e fluxo de uma operação com dois nós. O cliente calcula o dono da chave e envia \texttt{GET}, \texttt{PUT} ou \texttt{DELETE} em \texttt{/cache/\{chave\}} diretamente a ele.}
+\label{fig:arquitetura}
+\end{figure}
+
+\begin{table*}[t]
+\caption{Requisitos, implementação e verificação}
+\label{tab:requisitos}
+\centering
+\footnotesize\let\cod\texttt
+\renewcommand{\arraystretch}{1.15}
+\begin{tabular}{L{3.0cm}L{7.2cm}L{6.5cm}}
+\hline
+\textbf{Requisito} & \textbf{Implementação} & \textbf{Verificação} \\
+\hline
+GET, PUT e DELETE & Rotas HTTP em \cod{/cache/\{chave\}}; métodos do cliente e da ferramenta \cod{cachectl} & \cod{TestContratoHTTP}, \cod{TestOperacoesNoNoResponsavel}; demonstração \\
+Dois ou mais servidores & Processos \cod{cached} independentes (portas 8081 e 8082 ou contêineres) & \cod{TestDoisNosEFalha}; demonstração e Docker Compose \\
+Distribuição por hashing & $\mathrm{CRC32}(\text{chave}) \bmod N$ sobre a lista ordenada de nós & \cod{TestDistribuicaoEquilibrada}, \cod{TestRoteamentoDeterministico} \\
+Expiração por TTL & Instante de expiração por entrada, verificado a cada leitura (\cod{?ttl=} em segundos) & \cod{TestExpiracaoESobrescrita}, exemplo \cod{Example\_ttl} \\
+Substituição LRU & Mapa e lista duplamente encadeada; remoção da cauda ao exceder a capacidade & \cod{TestRemocaoLRUEExclusao}, \cod{Example\_lru}; Seção~V-B \\
+Acesso pela rede & HTTP/1.1 com prazo por operação e reutilização de conexões & Testes com servidores HTTP reais; execução em contêineres \\
+Com e sem cache; cargas diferentes; falha & \cod{cachebench} e \cod{scripts/demo.sh}: 1 a 64 tarefas, 50 a 1.600 chaves, cargas uniforme e Zipf, queda do nó B & Seções~V-A, V-B e V-C \\
+\hline
+\end{tabular}
+\end{table*}
+
+\subsection{Nó de cache}
+Cada nó (\cod{cached}) guarda um mapa \cod{chave}~$\rightarrow$~elemento da lista, uma lista duplamente encadeada ordenada por recência e um mutex, já que as duas estruturas mudam juntas e o servidor atende requisições concorrentes. O \cod{Get} retorna ausência se a chave não existe ou se o prazo já venceu; nesse caso, a entrada é removida (expiração passiva). Caso contrário, a entrada vai para a frente da lista. O \cod{Put} grava a entrada na frente e, se o total passa da capacidade, remove a cauda (LRU). O \cod{Delete} é idempotente. Todas as operações custam $O(1)$. O nó conta acertos, ausências, expirações e remoções por LRU e expõe os contadores em \cod{GET /estatisticas}. O relógio é injetável, o que permite testar a fronteira exata do TTL.
+
+A interface segue a semântica do HTTP~\cite{rfc9110}: \cod{GET} responde 200 com o valor ou 404; \cod{PUT} aceita valores de até 1~MiB e TTL em segundos (0 = sem prazo) e responde 204; \cod{DELETE} responde 204. Chaves fora de \cod{[A-Za-z0-9\_-]\{1,128\}}, TTL inválido e corpo grande demais recebem 400 ou 413.
+
+\subsection{Cliente e roteamento}
+O cliente escolhe o nó por $\mathrm{CRC32}(\text{chave}) \bmod N$. Em 10.000 chaves sequenciais, a divisão foi de 5.000/5.000 com dois nós, e o maior desvio foi de 3,2\% com cinco nós. O cliente distingue \emph{ausência} (o nó respondeu sem a chave) de \emph{falha do nó} (conexão recusada, prazo esgotado ou status inesperado), informando a operação e o endereço do nó. Assim, a aplicação pode recorrer à origem quando um nó cai. O transporte aplica um prazo por operação (500~ms por padrão) e mantém até 128 conexões ociosas por nó (Seção~VI).
+
+\begin{figure}[t]
+\footnotesize
+\hrule\smallskip
+\begin{algorithmic}[1]
+\STATE $n \gets \textit{nós}[\mathrm{CRC32}(k) \bmod N]$
+\STATE $r \gets \mathrm{GET}(n, k)$ \COMMENT{prazo de 500 ms}
+\IF{$r$ é acerto}
+\RETURN o valor de $r$
+\ENDIF
+\STATE $v \gets \mathrm{origem}(k)$ \COMMENT{5 ms no experimento}
+\IF{$r$ é ausência \textbf{e} a origem respondeu}
+\STATE $\mathrm{PUT}(n, k, v)$ \COMMENT{sem TTL}
+\ENDIF
+\RETURN $v$
+\end{algorithmic}
+\smallskip\hrule
+\caption{Leitura de uma chave $k$ no modo com cache (\emph{cache-aside}), como no \texttt{cachebench}. Se o nó está indisponível, $r$ é um erro: a leitura vai à origem e o nó não é preenchido.}
+\label{fig:leitura}
+\end{figure}
+
+\subsection{Ferramentas e decisões de projeto}
+O \cod{cachectl} executa as operações, mostra o nó de uma chave e lista as estatísticas de todos os nós. O \cod{cachebench} gera uma sequência de chaves com semente fixa (uniforme ou Zipf) e a lê em dois modos sobre a mesma origem simulada: \emph{direto} (sempre na origem) e \emph{com cache} (\emph{cache-aside}, Fig.~\ref{fig:leitura}). Quando o nó falha, o modo com cache lê a origem sem tentar preencher o nó. O script \cod{demo.sh} executa toda a avaliação. As principais escolhas foram: hashing modular em vez de consistente (simples, adequado a uma lista fixa de nós); HTTP em vez de protocolo binário (biblioteca padrão e depuração com \cod{curl}); expiração passiva (sem rotina extra, ao custo de entradas vencidas ocuparem espaço até a remoção pelo LRU); e nenhuma replicação, já que no \emph{cache-aside} perder o cache não perde dados.
+
+\section{Metodologia}
+
+Os experimentos rodaram em um Apple M5 (10 núcleos, 16~GiB) com macOS 27.0.1 e Go 1.27.5, com os dois nós e o cliente na mesma máquina, comunicando por \emph{loopback}. A origem simulada espera 5~ms por leitura. A latência de cada leitura cobre o caminho completo, incluindo a ida à origem e o preenchimento. Reportamos os percentis p50 e p95 (método do posto mais próximo), a média e a vazão. A taxa de acertos é acertos/(acertos~+~ausências); a taxa de erros de leitura inclui também as falhas de conexão no denominador. O script reinicia os nós entre as etapas:
+\begin{enumerate}
+\item \emph{Operações e TTL}: \cod{put}, \cod{get} e \cod{delete}, e uma entrada com TTL de 2~s lida antes e depois do prazo.
+\item \emph{Com e sem cache}: capacidade de 1.000 entradas por nó; 2.000 leituras uniformes sobre 100 chaves; 1, 4, 16 e 64 tarefas.
+\item \emph{Capacidade limitada}: 100 entradas por nó ($C=200$); 5.000 leituras com 8 tarefas; $K$ de 50 a 1.600 chaves; cargas uniforme e Zipf (peso da chave $k$ proporcional a $(k+1)^{-1{,}1}$).
+\item \emph{Queda e recuperação}: 2.000 leituras sobre 100 chaves com 4 tarefas, em cinco estados: aquecimento, dois nós ativos, nó B encerrado com \cod{SIGKILL}, B reiniciado vazio e B repovoado.
+\end{enumerate}
+
+\section{Resultados e Discussão}
+
+\subsection{Tempo de resposta com e sem cache}
+
+\begin{table}[t]
+\caption{Com e sem cache: 2.000 leituras sobre 100 chaves}
+\label{tab:concorrencia}
+\centering
+\footnotesize\let\cod\texttt
+\setlength{\tabcolsep}{3.2pt}
+\begin{tabular}{rrrrrrr}
+\hline
+& \multicolumn{2}{c}{\textbf{Média (ms)}} & & \multicolumn{2}{c}{\textbf{Vazão (req/s)}} & \\
+\textbf{Tarefas} & \textbf{sem} & \textbf{com} & \textbf{Ganho} & \textbf{sem} & \textbf{com} & \textbf{Acertos} \\
+\hline
+1 & 5,62 & 0,38 & 14,8$\times$ & 178 & 2.623 & 95,0\% \\
+4 & 5,65 & 0,40 & 14,1$\times$ & 708 & 9.856 & 94,7\% \\
+16 & 5,61 & 0,65 & 8,6$\times$ & 2.854 & 23.755 & 93,8\% \\
+64 & 5,64 & 1,17 & 4,8$\times$ & 11.067 & 50.672 & 89,8\% \\
+\hline
+\end{tabular}
+\end{table}
+
+\begin{figure*}[t]
+\centering
+\includegraphics[width=\textwidth]{figuras/concorrencia.pdf}
+\caption{Latência mediana (a) e vazão (b) com e sem cache, por número de tarefas concorrentes.}
+\label{fig:concorrencia}
+\end{figure*}
+
+O cache reduziu o tempo de resposta em todas as cargas (Tabela~\ref{tab:concorrencia} e Fig.~\ref{fig:concorrencia}). Com uma tarefa, a mediana caiu de 5,65 para 0,07~ms: um acerto custa uma ida e volta HTTP local, enquanto a leitura direta paga os 5~ms da origem. A média caiu 14,8 vezes, a vazão subiu na mesma proporção, e a origem recebeu 100 leituras em vez de 2.000. Isso é coerente com a Eq.~(1): com $h=0{,}95$, o termo da origem cai para 5\% do original.
+
+O ganho diminuiu com a concorrência, por dois motivos. Primeiro, a contenção: a mediana com cache subiu de 0,07 para 0,42~ms, porque 64 tarefas disputam o mutex de cada nó e a CPU da mesma máquina. A espera da origem não consome CPU, então a vazão sem cache cresce quase linearmente. Segundo, as ausências concorrentes: o mínimo é 100 (uma por chave), mas com 64 tarefas houve 204. Em 104 casos, mais de uma tarefa pediu a mesma chave antes do preenchimento (\emph{cache stampede}). O p95 com cache fica perto de 5~ms a partir de 4 tarefas, porque as ausências passam de 5\% das leituras. O cache melhora muito a mediana e a média, mas a primeira leitura de cada chave continua pagando o custo da origem.
+
+\subsection{Taxa de acertos com capacidade limitada}
+
+\begin{table}[t]
+\caption{Taxa de acertos com 100 entradas por nó ($C=200$)}
+\label{tab:capacidade}
+\centering
+\footnotesize\let\cod\texttt
+\setlength{\tabcolsep}{4pt}
+\begin{tabular}{rrrrrr}
+\hline
+& \multicolumn{3}{c}{\textbf{Taxa de acertos}} & \multicolumn{2}{c}{\textbf{Média (ms)}} \\
+$K$ & \textbf{Unif.} & \textbf{Estimativa} & \textbf{Zipf} & \textbf{Unif.} & \textbf{Zipf} \\
+\hline
+50 & 98,7\% & 99,0\% & 98,6\% & 0,20 & 0,19 \\
+100 & 97,5\% & 98,0\% & 97,6\% & 0,25 & 0,24 \\
+200 & 95,0\% & 96,0\% & 95,6\% & 0,38 & 0,34 \\
+400 & 48,6\% & 50,0\% & 86,3\% & 3,06 & 0,81 \\
+800 & 24,4\% & 25,0\% & 77,1\% & 4,61 & 1,34 \\
+1.600 & 12,0\% & 12,5\% & 70,5\% & 5,33 & 1,72 \\
+\hline
+\end{tabular}\par\smallskip
+{\scriptsize Estimativa uniforme: $1-K/5000$ se $K\le C$; $C/K$ se $K>C$.}
+\end{table}
+
+\begin{table}[t]
+\caption{Contadores dos nós ao fim de quatro rodadas}
+\label{tab:nos}
+\centering
+\footnotesize\let\cod\texttt
+\setlength{\tabcolsep}{4pt}
+\begin{tabular}{llrrrr}
+\hline
+\textbf{Rodada} & \textbf{Nó} & \textbf{Itens} & \textbf{Acertos} & \textbf{Ausências} & \textbf{Remoções} \\
+\hline
+Uniforme, $K=200$ & A & 100 & 2.415 & 146 & 20 \\
+ & B & 98 & 2.333 & 106 & 0 \\
+Uniforme, $K=1.600$ & A & 100 & 314 & 2.205 & 2.097 \\
+ & B & 100 & 288 & 2.193 & 2.085 \\
+Zipf, $K=50$ & A & 26 & 3.588 & 35 & 0 \\
+ & B & 24 & 1.342 & 35 & 0 \\
+Zipf, $K=1.600$ & A & 100 & 2.528 & 722 & 612 \\
+ & B & 100 & 996 & 754 & 642 \\
+\hline
+\end{tabular}\par\smallskip
+{\scriptsize Lidos em \texttt{GET /estatisticas}; 100 entradas por nó; nós reiniciados entre rodadas.}
+\end{table}
+
+\begin{figure}[t]
+\centering
+\includegraphics[width=\columnwidth]{figuras/capacidade.pdf}
+\caption{Taxa de acertos em função do número de chaves distintas, com a estimativa $C/K$ para a carga uniforme (tracejado).}
+\label{fig:capacidade}
+\end{figure}
+
+Enquanto as chaves cabem no cache ($K \le 200$), quase todas as leituras acertam (Tabela~\ref{tab:capacidade} e Fig.~\ref{fig:capacidade}). Acima disso, a carga uniforme segue $C/K$ a menos de 1,4 ponto percentual. Como nenhuma política supera esse limite sob acesso uniforme, o resultado confirma que a capacidade é respeitada e totalmente usada. Os contadores dos nós confirmam a substituição (Tabela~\ref{tab:nos}): com 1.600 chaves, os nós fizeram 2.097 e 2.085 remoções por LRU e terminaram com exatamente 100 itens cada. Com $K=C=200$, o hashing deu 102 chaves ao nó A e 98 ao B; A precisou remover 20 entradas, e por isso a taxa ficou um ponto abaixo da estimativa.
+
+Na carga Zipf, o LRU mostra seu valor: com 1.600 chaves, a taxa de acertos ficou em 70,5\%, contra 12,0\% na uniforme, e a latência média foi de 1,72~ms, contra 5,33~ms. As chaves populares ficam sempre na frente da lista, e as remoções caem sobre as raras. Os contadores também mostram que o hashing equilibra as chaves, mas não a carga: na carga Zipf com 50 chaves, os nós guardaram 26 e 24 itens, mas o nó A respondeu 3.588 acertos contra 1.342 do B, porque as chaves mais quentes caíram em A. Com 1.600 chaves a diferença continua: 2.528 acertos em A contra 996 em B. Esse desequilíbrio (\emph{hot keys}) costuma ser tratado com réplicas das chaves populares~\cite{nishtala2013}.
+
+\subsection{Queda e recuperação de um servidor}
+
+\begin{table}[t]
+\caption{Queda e recuperação do nó B (2.000 leituras, 100 chaves)}
+\label{tab:falha}
+\centering
+\footnotesize\let\cod\texttt
+\setlength{\tabcolsep}{3pt}
+\begin{tabular}{lrrrrrr}
+\hline
+\textbf{Estado} & \textbf{Acertos} & \textbf{Aus.} & \textbf{Indisp.} & \textbf{Origem} & \textbf{Média} & \textbf{Vazão} \\
+\hline
+Aquecimento & 1.894 & 106 & 0 & 106 & 0,40 & 10.022 \\
+Dois nós ativos & 2.000 & 0 & 0 & 0 & 0,10 & 41.008 \\
+B fora do ar & 989 & 0 & 1.011 & 1.011 & 2,91 & 1.294 \\
+B reiniciado & 1.944 & 56 & 0 & 56 & 0,26 & 15.397 \\
+B repovoado & 2.000 & 0 & 0 & 0 & 0,10 & 39.902 \\
+\hline
+\end{tabular}\par\smallskip
+{\scriptsize Média em ms; vazão em req/s; Indisp.: leituras com o nó indisponível.}
+\end{table}
+
+\begin{figure}[t]
+\centering
+\includegraphics[width=\columnwidth]{figuras/falha.pdf}
+\caption{Destino das leituras em cada estado do experimento de falha.}
+\label{fig:falha}
+\end{figure}
+
+Com o nó B fora do ar, todas as leituras de chaves de B (1.011 de 2.000, ou 50,6\%) falharam no cache com conexão recusada (Tabela~\ref{tab:falha} e Fig.~\ref{fig:falha}). As chaves de A não foram afetadas: as 989 leituras restantes acertaram. Os dados, porém, continuaram 100\% disponíveis para a aplicação, pois cada falha recorreu à origem, sem nenhum erro. O custo apareceu em desempenho: a vazão caiu 96,8\% (41.008 $\rightarrow$ 1.294~req/s), e a latência média subiu de 0,10 para 2,91~ms. Sem esse recurso, 50,6\% das leituras teriam falhado. Com $N$ nós, a queda de um afeta cerca de $1/N$ das chaves.
+
+O nó B voltou vazio, porque o armazenamento é volátil: a primeira consulta a uma chave dele retornou ausência, não erro. Na rodada seguinte houve 56 ausências (as 50 chaves de B e 6 leituras concorrentes), e na próxima a taxa de acertos voltou a 100\%. A queda por \cod{SIGKILL} gera recusa imediata de conexão. Se o nó travasse, cada leitura esperaria o prazo de 500~ms antes de recorrer à origem, cenário em que um disjuntor (\emph{circuit breaker}) ajudaria.
+
+\subsection{Remapeamento com hashing modular}
+A lista de nós é fixa: quando B cai, suas chaves continuam apontando para ele, o que evita uma migração em massa. Se o cliente retirasse B da lista, o hashing modular moveria muito mais que as chaves perdidas. Em 100.000 chaves, passar de 3 para 2 nós move 66,7\% delas, e de 4 para 3, 74,9\%. Com hashing consistente, seriam 33,3\% e 25,0\%~\cite{karger1997}. Para membros dinâmicos, o hashing consistente é necessário; para a lista fixa deste trabalho, o modular basta.
+
+\subsection{Ameaças à validade}
+Nós e cliente compartilham a mesma máquina e se comunicam por \emph{loopback}. Em uma rede real, cada operação somaria de 0,1 a 1~ms, o que reduziria o ganho relativo, sem anulá-lo enquanto a origem custar bem mais que a rede. A origem tem atraso fixo. Repetimos todos os experimentos: as taxas de acertos diferiram em no máximo 0,5 ponto percentual, enquanto latência e vazão variaram até 2,4 vezes entre execuções, por causa do escalonador do macOS. Por isso, só comparamos números de uma mesma execução. Uma terceira execução, em contêiner Linux com Go 1.22, reproduziu as taxas de acertos (diferença de até 0,5 ponto percentual) e um ganho de 14,1 vezes com uma tarefa.
+
+\section{Testes, Exemplos e Reprodução}
+
+\subsection{Testes automatizados}
+
+\begin{table}[t]
+\caption{Testes automatizados por pacote}
+\label{tab:testes}
+\centering
+\footnotesize\let\cod\texttt
+\setlength{\tabcolsep}{3pt}
+\begin{tabular}{lrrL{4.1cm}}
+\hline
+\textbf{Pacote} & \textbf{Testes} & \textbf{Cobert.} & \textbf{O que verificam} \\
+\hline
+\cod{cache} & 7 & 100\% & ordem do LRU, fronteira do TTL, contadores, concorrência \\
+\cod{cachehttp} & 2 & 87,5\% & status de cada rota, limites de entrada \\
+\cod{cluster} & 6 & 96,2\% & roteamento, equilíbrio (desvio $<5\%$), falha de nó \\
+\cod{nodehttp} & 5 & 84,8\% & dois servidores reais, prazo de rede, conexões \\
+\cod{benchmark} & 7 & 100\% & acertos, recurso à origem, percentis, vazão \\
+\hline
+\end{tabular}
+\end{table}
+
+São 27 testes e exemplos executáveis, rodados com o detector de condições de corrida (\cod{go test -race}), com 93,8\% de cobertura dos pacotes internos (Tabela~\ref{tab:testes}). Os exemplos de LRU, TTL e roteamento também servem de documentação, porque a saída esperada é conferida a cada execução. Uma integração contínua no GitHub verifica formatação, análise estática e testes com Go 1.22 e com a versão estável, e executa a demonstração completa a cada envio.
+
+\subsection{Um defeito encontrado pela medição}
+O benchmark revelou um defeito que os testes funcionais não pegavam. Com 8 tarefas e 1.600 chaves, 322 leituras falharam com \cod{can't assign requested address}. O cliente HTTP padrão do Go mantém só duas conexões ociosas por servidor~\cite{gonethttp}. As demais eram fechadas a cada requisição e ficavam em \cod{TIME\_WAIT}, até esgotar as portas efêmeras. Antes da correção, escrevemos um teste que conta as conexões abertas por 16 tarefas com 50 leituras cada: ele falhou com 266 conexões para 800 leituras. Com até 128 conexões ociosas por nó, o teste passou, os erros desapareceram, e o p95 com 64 tarefas caiu de 36 para 6,4~ms.
+
+\subsection{Reprodução e exemplo de uso}
+Um único script refaz toda a avaliação: compila os binários, sobe os dois nós, executa as quatro etapas da Seção~IV e grava em \cod{resultados/} as tabelas \cod{concorrencia.csv}, \cod{capacidade.csv} e \cod{falha.csv}, além do registro completo \cod{saida.txt}. A Fig.~\ref{fig:reproducao} mostra os comandos. O primeiro exige Go 1.22 ou mais recente; o segundo, apenas Docker; o terceiro executa formatação, análise estática e testes com \cod{-race}. Os dados deste relatório estão em \cod{docs/resultados/}, e \cod{scripts/graficos.py} gera as figuras a partir deles. As cargas usam semente fixa, então cada execução lê a mesma sequência de chaves; só os tempos dependem da máquina (Seção~V-E).
+
+\begin{figure}[t]
+\footnotesize
+\hrule
+\begin{verbatim}
+$ ./scripts/demo.sh
+$ docker compose run --rm demo
+$ make testes
+\end{verbatim}
+\hrule
+\begin{verbatim}
+$ cachectl no chave-0
+http://127.0.0.1:8081
+$ cachectl no chave-4
+http://127.0.0.1:8082
+$ cachectl put exemplo valor
+$ cachectl get exemplo
+valor
+$ cachectl delete exemplo
+$ cachectl get exemplo            # código 2
+$ cachectl -ttl 2 put sessao ativa
+$ cachectl get sessao
+ativa
+$ sleep 3; cachectl get sessao    # código 2
+\end{verbatim}
+\hrule
+\caption{Comandos de reprodução (acima) e etapa~1 da demonstração com os dois nós ativos (abaixo), sem as mensagens de \texttt{stderr}. O código de saída~2 indica chave ausente.}
+\label{fig:reproducao}
+\end{figure}
+
+\section{Limitações e Trabalhos Futuros}
+
+O sistema não tem replicação: as chaves de um nó caído ficam sem cache até ele voltar. A lista de nós é fixa, e o hashing modular remapearia a maioria das chaves se ela mudasse; o hashing consistente com nós virtuais resolveria isso. Outros passos naturais são: um disjuntor para falhas lentas; a coalescência de ausências concorrentes (por exemplo, com \cod{singleflight}), contra o \emph{cache stampede}; a expiração ativa por amostragem; autenticação e TLS, já que os nós hoje só devem ser usados em rede confiável; e \emph{snapshots}, para reduzir o reaquecimento após reinícios.
+
+\section{Conclusão}
+
+O sistema cumpre todos os requisitos propostos: operações \cod{GET}, \cod{PUT} e \cod{DELETE} acessíveis pela rede, dois ou mais servidores independentes, distribuição por hashing, expiração por TTL e substituição LRU, cada um com verificação automatizada. Nos experimentos, o cache reduziu a latência média em até 14,8 vezes e as leituras na origem em até 95\%. O ganho diminuiu com a concorrência, por contenção e por ausências simultâneas. Com capacidade limitada, a taxa de acertos seguiu o limite $C/K$ na carga uniforme, e o LRU preservou as chaves populares na carga Zipf. A queda de um dos dois servidores tirou do cache metade das leituras, sem perda de dados graças ao \emph{cache-aside}, e o servidor se repovoou em uma rodada ao voltar. Por fim, o benchmark sob carga revelou um defeito de reutilização de conexões que os testes funcionais não pegavam, o que reforça o valor de medir o sistema, e não apenas testá-lo.
+
+% Equilibra as duas colunas da última página (recomendação do IEEE): a coluna
+% da direita começa na referência indicada. Ajuste o número se o texto mudar.
+\IEEEtriggeratref{6}
+\begin{thebibliography}{00}
+\bibitem{nishtala2013} R. Nishtala \emph{et al.}, ``Scaling Memcache at Facebook,'' in \emph{Proc. 10th USENIX Symp. Networked Systems Design and Implementation (NSDI)}, Lombard, IL, USA, 2013, pp. 385--398.
+\bibitem{coulouris2011} G. Coulouris, J. Dollimore, T. Kindberg, and G. Blair, \emph{Distributed Systems: Concepts and Design}, 5th ed. Boston, MA, USA: Addison-Wesley, 2011.
+\bibitem{vansteen2023} M. van Steen and A. S. Tanenbaum, \emph{Distributed Systems}, 4th ed. distributed-systems.net, 2023.
+\bibitem{redis} Redis, ``EXPIRE,'' Redis documentation. [Online]. Disponível: \url{https://redis.io/docs/latest/commands/expire/}. Acesso em: 16 dez. 2026.
+\bibitem{breslau1999} L. Breslau, P. Cao, L. Fan, G. Phillips, and S. Shenker, ``Web caching and Zipf-like distributions: Evidence and implications,'' in \emph{Proc. IEEE INFOCOM}, New York, NY, USA, 1999, pp. 126--134.
+\bibitem{karger1997} D. Karger, E. Lehman, T. Leighton, R. Panigrahy, M. Levine, and D. Lewin, ``Consistent hashing and random trees: Distributed caching protocols for relieving hot spots on the World Wide Web,'' in \emph{Proc. 29th ACM Symp. Theory of Computing (STOC)}, El Paso, TX, USA, 1997, pp. 654--663.
+\bibitem{decandia2007} G. DeCandia \emph{et al.}, ``Dynamo: Amazon's highly available key-value store,'' in \emph{Proc. 21st ACM Symp. Operating Systems Principles (SOSP)}, Stevenson, WA, USA, 2007, pp. 205--220.
+\bibitem{rfc9110} R. Fielding, M. Nottingham, and J. Reschke, ``HTTP Semantics,'' IETF, RFC 9110, Jun. 2022.
+\bibitem{gonethttp} The Go Authors, ``Package net/http,'' Go documentation. [Online]. Disponível: \url{https://pkg.go.dev/net/http}. Acesso em: 16 dez. 2026.
+\end{thebibliography}
+
+\end{document}
