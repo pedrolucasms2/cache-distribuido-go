@@ -20,6 +20,9 @@ import (
 // NosPadrao são os endereços da demonstração local, em ordem de roteamento.
 const NosPadrao = "http://127.0.0.1:8081,http://127.0.0.1:8082"
 
+// maxConexoesOciosas limita as conexões mantidas abertas para reutilização em cada nó.
+const maxConexoesOciosas = 128
+
 // ErrEntradaInvalida indica que o nó rejeitou a chave, o valor ou o TTL.
 var ErrEntradaInvalida = errors.New("o nó rejeitou a entrada do cache")
 
@@ -37,7 +40,12 @@ func Conectar(enderecos string, prazo time.Duration) (*cluster.Cliente, error) {
 	if i := slices.IndexFunc(nos, origemInvalida); i >= 0 {
 		return nil, fmt.Errorf("endereço de nó inválido %q", nos[i])
 	}
-	return cluster.Novo(nos, transporte{&http.Client{Timeout: prazo, CheckRedirect: recusarRedirecionamento}})
+	// O padrão do Go mantém só 2 conexões ociosas por host; sob concorrência, as demais seriam
+	// abertas e fechadas a cada requisição, esgotando as portas efêmeras do cliente.
+	conexoes := http.DefaultTransport.(*http.Transport).Clone()
+	conexoes.MaxIdleConns = maxConexoesOciosas * len(nos)
+	conexoes.MaxIdleConnsPerHost = maxConexoesOciosas
+	return cluster.Novo(nos, transporte{&http.Client{Timeout: prazo, Transport: conexoes, CheckRedirect: recusarRedirecionamento}})
 }
 
 func origemInvalida(no string) bool {
